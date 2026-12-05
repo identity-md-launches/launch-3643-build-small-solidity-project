@@ -67,9 +67,31 @@ contract SeatPortraitsTest is SeatPortraitsFixture {
         _assertUnusedSeat(0);
     }
 
+    function testApprovedIdentityOperatorCannotMint() public {
+        vm.startPrank(alice);
+        identity.approve(bob, 0);
+        identity.setApprovalForAll(bob, true);
+        vm.stopPrank();
+
+        _expectMintFailure(SeatPortraits.NotSeatHolder.selector, 0, bob);
+        _assertUnusedSeat(0);
+    }
+
     function testUnmintedIdentitySeatRevertsEvenWithValidProof() public {
         _expectMintFailure(SeatPortraits.NotSeatHolder.selector, 1, alice);
         _assertUnusedSeat(1);
+    }
+
+    function testMalformedIdentityOwnerResponseCannotAuthorizeMint() public {
+        bytes memory ownerQuery = abi.encodeCall(ERC721.ownerOf, (0));
+        vm.mockCall(address(identity), ownerQuery, abi.encodePacked(alice));
+        _expectMintFailure(SeatPortraits.NotSeatHolder.selector, 0, alice);
+
+        uint256 dirtyOwner = (uint256(1) << 160) | uint160(alice);
+        vm.mockCall(address(identity), ownerQuery, abi.encode(dirtyOwner));
+        _expectMintFailure(SeatPortraits.NotSeatHolder.selector, 0, alice);
+
+        _assertUnusedSeat(0);
     }
 
     function testSameWalletCannotMintTwice() public {
@@ -176,6 +198,22 @@ contract SeatPortraitsTest is SeatPortraitsFixture {
         assertEq(imd.allowance(alice, address(portraits)), 0);
     }
 
+    function testOneWeiPriceSendsBothPaymentsDirectlyFromMinter() public {
+        portraits.lowerPrice(1);
+        _approve(alice, 1);
+
+        vm.expectEmit(true, true, false, true, address(imd));
+        emit MockIMD.Transfer(alice, burnSink, 0);
+        vm.expectEmit(true, true, false, true, address(imd));
+        emit MockIMD.Transfer(alice, payee, 1);
+        _mintFirst(0, alice);
+
+        assertEq(imd.balanceOf(alice), BALANCE - 1);
+        assertEq(imd.allowance(alice, address(portraits)), 0);
+        assertEq(imd.balanceOf(burnSink), 0);
+        assertEq(imd.balanceOf(payee), 1);
+    }
+
     function testShortAllowanceRollsBackBothPaymentsAndMint() public {
         _approve(alice, DEFAULT_PRICE / 2);
         _expectMintFailure(SafeTransferLib.TransferFromFailed.selector, 0, alice);
@@ -210,6 +248,37 @@ contract SeatPortraitsTest is SeatPortraitsFixture {
         assertEq(imd.allowance(alice, address(portraits)), BALANCE);
         assertEq(imd.balanceOf(burnSink), 0);
         assertEq(imd.balanceOf(payee), 0);
+    }
+
+    function testLaterMintWithShortAllowancePreservesFirstPrintAndCanBeRetried() public {
+        uint256 first = _mintFirst(0, alice);
+        _transferSeat(0, alice, bob);
+        _approve(bob, DEFAULT_PRICE - 1);
+
+        vm.expectRevert(SafeTransferLib.TransferFromFailed.selector);
+        _mintAgain(0, bob);
+
+        assertEq(portraits.totalSupply(), 1);
+        assertEq(portraits.ownerOf(first), alice);
+        assertEq(portraits.balanceOf(bob), 0);
+        assertFalse(portraits.hasMinted(0, bob));
+        assertEq(portraits.keepersOf(0).length, 1);
+        assertEq(portraits.keepersOf(0)[0], alice);
+        (bytes32 jpg, bytes32 webp) = portraits.hashesOf(0);
+        (bytes32 expectedJpg, bytes32 expectedWebp) = _hashesFor(0);
+        assertEq(jpg, expectedJpg);
+        assertEq(webp, expectedWebp);
+        _assertMissingToken(2);
+        assertEq(imd.allowance(bob, address(portraits)), DEFAULT_PRICE - 1);
+        assertEq(imd.balanceOf(bob), BALANCE);
+        assertEq(imd.balanceOf(burnSink), DEFAULT_PRICE / 2);
+        assertEq(imd.balanceOf(payee), DEFAULT_PRICE / 2);
+        _assertNoCustody(portraits, imd);
+
+        _approve(bob, DEFAULT_PRICE);
+        uint256 second = _mintAgain(0, bob);
+        assertEq(second, 2);
+        assertEq(portraits.keeperIndexOf(second), 2);
     }
 
     function testOwnerCanOnlyLowerPriceAndMayLowerToZero() public {
@@ -338,6 +407,9 @@ contract SeatPortraitsTest is SeatPortraitsFixture {
         assertTrue(portraits.hasMinted(0, alice));
         assertEq(portraits.keepersOf(0)[0], alice);
         _assertMissingToken(tokenId);
+        vm.prank(alice);
+        vm.expectRevert(ERC721.TokenDoesNotExist.selector);
+        portraits.burn(tokenId);
 
         uint256 second = _mintAgain(0, bob);
         assertEq(second, 2);
