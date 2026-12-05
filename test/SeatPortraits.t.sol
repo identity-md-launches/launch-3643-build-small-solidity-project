@@ -20,6 +20,71 @@ contract ContractKeeper {
     }
 }
 
+interface IPayHook {
+    function onPay() external;
+}
+
+// The real IMD has no transfer hooks. This one calls back into a contract payer so the suite can see
+// whether mint has settled its own state before it touches the payment token.
+contract HookIMD {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        if (from.code.length != 0) IPayHook(from).onPay();
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+// A seat holder that repeats its own mint call from inside each payment hook of that mint.
+contract ReentrantKeeper is IPayHook {
+    SeatPortraits private immutable collection;
+    bytes private mintCall;
+    bool private reentering;
+    uint256 public attempts;
+    uint256 public successes;
+    uint256 public alreadyMintedReverts;
+
+    constructor(SeatPortraits collection_, HookIMD token) {
+        collection = collection_;
+        token.approve(address(collection_), type(uint256).max);
+    }
+
+    function mintPortrait(bytes calldata mintCall_) external returns (uint256) {
+        mintCall = mintCall_;
+        (bool ok, bytes memory result) = address(collection).call(mintCall_);
+        if (!ok) {
+            assembly {
+                revert(add(result, 0x20), mload(result))
+            }
+        }
+        return abi.decode(result, (uint256));
+    }
+
+    function onPay() external {
+        // The hooks of the nested mint itself must not recurse again.
+        if (reentering) return;
+        reentering = true;
+        ++attempts;
+        (bool ok, bytes memory result) = address(collection).call(mintCall);
+        if (ok) ++successes;
+        else if (bytes4(result) == SeatPortraits.AlreadyMinted.selector) ++alreadyMintedReverts;
+        reentering = false;
+    }
+}
+
 contract SeatPortraitsTest is SeatPortraitsFixture {
     function testHolderCanMintAndBothEventsAndPaymentsAreExact() public {
         assertEq(portraits.totalSupply(), 0);
@@ -487,6 +552,89 @@ contract SeatPortraitsTest is SeatPortraitsFixture {
         vm.prank(alice);
         vm.expectRevert(SeatPortraits.SeatOutOfRange.selector);
         portraits.mint(seatId, bytes32(0), bytes32(0), new bytes32[](0), ACK);
+    }
+
+    function testKeptReportsBurnedShareNotPayeeShareAtOddPrices() public {
+        uint256 oddPrice = DEFAULT_PRICE - 1;
+        portraits.lowerPrice(oddPrice);
+        vm.expectEmit(true, true, true, true, address(portraits));
+        emit SeatPortraits.Kept(0, alice, 1, 1, oddPrice, 1e18 - 1);
+        _mintFirst(0, alice);
+
+        portraits.lowerPrice(1);
+        _transferSeat(0, alice, bob);
+        vm.expectEmit(true, true, true, true, address(portraits));
+        emit SeatPortraits.Kept(0, bob, 2, 2, 1, 0);
+        _mintAgain(0, bob);
+    }
+
+    function testReentrantFirstMintFromPaymentHookCannotMintSameSeatTwice() public {
+        (SeatPortraits collection, HookIMD token, ReentrantKeeper keeper) = _deployWithHookToken();
+        _transferSeat(0, alice, address(keeper));
+        (bytes32 jpg, bytes32 webp) = _hashesFor(0);
+
+        uint256 tokenId =
+            keeper.mintPortrait(abi.encodeCall(SeatPortraits.mint, (0, jpg, webp, _proofFor(tree, 0), ACK)));
+
+        _assertReentryBlocked(collection, token, keeper, tokenId, 1);
+    }
+
+    function testReentrantLaterMintFromPaymentHookCannotMintSameSeatTwice() public {
+        (SeatPortraits collection, HookIMD token, ReentrantKeeper keeper) = _deployWithHookToken();
+        token.mint(alice, DEFAULT_PRICE);
+        (bytes32 jpg, bytes32 webp) = _hashesFor(0);
+        bytes32[] memory proof = _proofFor(tree, 0);
+        vm.startPrank(alice);
+        token.approve(address(collection), DEFAULT_PRICE);
+        collection.mint(0, jpg, webp, proof, ACK);
+        vm.stopPrank();
+        _transferSeat(0, alice, address(keeper));
+
+        uint256 tokenId =
+            keeper.mintPortrait(abi.encodeCall(SeatPortraits.mint, (0, bytes32(0), bytes32(0), new bytes32[](0), ACK)));
+
+        _assertReentryBlocked(collection, token, keeper, tokenId, 2);
+        assertEq(collection.ownerOf(1), alice);
+        assertEq(collection.keepersOf(0)[0], alice);
+    }
+
+    function _deployWithHookToken() private returns (SeatPortraits collection, HookIMD token, ReentrantKeeper keeper) {
+        token = new HookIMD();
+        // _deploy only uses the token's address.
+        collection = _deploy(identity, MockIMD(address(token)), tree[0], DEFAULT_PRICE);
+        keeper = new ReentrantKeeper(collection, token);
+        // Enough for two prints, so a second one could only be stopped by the collection itself.
+        token.mint(address(keeper), 2 * DEFAULT_PRICE);
+    }
+
+    // `mintsSoFar` is both the keeper's expected index on seat 0 and the expected supply.
+    function _assertReentryBlocked(
+        SeatPortraits collection,
+        HookIMD token,
+        ReentrantKeeper keeper,
+        uint256 tokenId,
+        uint256 mintsSoFar
+    ) private {
+        assertEq(keeper.attempts(), 2, "one re-entry per payment transfer");
+        assertEq(keeper.successes(), 0, "re-entrant mint succeeded");
+        assertEq(keeper.alreadyMintedReverts(), 2, "re-entry not stopped by AlreadyMinted");
+
+        assertEq(tokenId, mintsSoFar);
+        assertEq(collection.ownerOf(tokenId), address(keeper));
+        assertEq(collection.balanceOf(address(keeper)), 1);
+        assertEq(collection.keeperIndexOf(tokenId), mintsSoFar);
+        assertEq(collection.keeperCount(0), mintsSoFar);
+        address[] memory keepers = collection.keepersOf(0);
+        assertEq(keepers.length, mintsSoFar);
+        assertEq(keepers[mintsSoFar - 1], address(keeper));
+        assertEq(collection.totalSupply(), mintsSoFar);
+        vm.expectRevert(ERC721.TokenDoesNotExist.selector);
+        collection.ownerOf(tokenId + 1);
+
+        assertEq(token.balanceOf(address(keeper)), DEFAULT_PRICE, "keeper paid more than one price");
+        assertEq(token.balanceOf(burnSink), mintsSoFar * (DEFAULT_PRICE / 2));
+        assertEq(token.balanceOf(payee), mintsSoFar * (DEFAULT_PRICE / 2));
+        _assertNoCustody(collection, MockIMD(address(token)));
     }
 
     function _expectMintFailure(bytes4 errorSelector, uint256 seatId, address keeper) private {
