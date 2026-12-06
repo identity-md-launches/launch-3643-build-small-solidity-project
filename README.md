@@ -4,7 +4,9 @@ SeatPortraits is a soulbound ERC-721 art collection for identity.md seats 0–19
 
 ## Minting and keeper history
 
-- A mint requires `msg.sender` to be the current `identity.ownerOf(seatId)`. Each wallet can mint a given seat once. A seat transfer lets the new holder mint their own print, while the previous holder keeps theirs.
+- For a direct mint, the current `identity.ownerOf(seatId)` calls `mint` and pays the IMD price.
+- For a delegated mint, the delegate calls `mintAsDelegate` with the vault address and pays the IMD price. The collection checks that the vault currently owns the seat and that delegate.xyz Registry V2 authorizes the caller for the vault’s whole wallet, the identity.md contract, or the specific seat. Rights-specific delegations do not count.
+- A delegated mint sends the print to the vault, records the vault as keeper, and uses up the vault’s one print for that seat. The registry check happens at mint time only. Revoking the delegation or transferring the seat leaves the print with its existing owner. A seat transfer lets the new seat holder mint their own print. Only the print owner can burn it.
 - A keeper’s number is their one-based position in the seat’s permanent mint history. The print owner can burn their print at any time. The history records every wallet that has minted, including those that later burned their prints. `keepersOf` returns the whole history, `keeperCount` returns its length, and the indexed `Kept` event supports off-chain indexing. `seatOf`, `keeperIndexOf`, `locked`, and `tokenURI` require a live print.
 - Minting emits `Locked` and uses `_mint` so contract holders can receive their print without an ERC-721 receiver callback. ERC-721 transfers and approvals revert. [ERC-5192](https://eips.ethereum.org/EIPS/eip-5192)
 - The contract charges the current `price` in IMD base units. It commits mint state before sending `price / 2` directly from the minter to `burnSink` and the rest directly to `payee`. The payee receives the extra base unit at an odd price. Both transfers and all mint state roll back if either transfer fails. The mint flow leaves both collection balances at zero. Unsolicited IMD transfers and forced ETH can leave funds stuck at the collection address.
@@ -19,7 +21,7 @@ keccak256(bytes.concat(keccak256(abi.encode(seatId, jpgSha256, webpSha256))))
 
 The publisher provides the digests and proofs to the mint page and verifies the manifest paths and file contents before deployment. The contract verifies the submitted leaf against `artRoot`; image dimensions and file availability are the publisher’s responsibility. The first successful mint of a seat stores its two hashes permanently. For later mints, submit both hashes as zero and an empty proof. The mint page can use `isProven(seatId)` to select the correct form.
 
-The mint page should display `DISCLAIMER`, collect the acknowledgement, and pass `keccak256(bytes(DISCLAIMER))` as `ack`. The minter approves the collection for the current IMD price and calls `mint` from the seat-holding wallet. The UI should refresh the proof requirement if a competing first mint lands before submission.
+The mint page should display `DISCLAIMER`, collect the acknowledgement, and pass `keccak256(bytes(DISCLAIMER))` as `ack`. The caller approves the collection for the current IMD price and submits the proof inputs through either mint method. The UI should refresh the proof requirement if a competing first mint lands before submission.
 
 `tokenURI` returns base64-encoded JSON containing the disclaimer, both Arweave links and their lowercase, `0x`-prefixed SHA-256 digests, the external URL, and numeric Seat and Keeper attributes. The deployer supplies JSON-safe base URI prefixes with any required trailing delimiter. Mints take only numeric or byte-valued inputs.
 

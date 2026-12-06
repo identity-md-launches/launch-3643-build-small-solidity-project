@@ -12,6 +12,13 @@ interface ISeatIdentity {
     function ownerOf(uint256 seatId) external view returns (address);
 }
 
+interface IDelegateRegistry {
+    function checkDelegateForERC721(address to, address from, address contract_, uint256 tokenId, bytes32 rights)
+        external
+        view
+        returns (bool);
+}
+
 interface IERC5192 {
     event Locked(uint256 tokenId);
     event Unlocked(uint256 tokenId);
@@ -27,6 +34,7 @@ contract SeatPortraits is ERC721, IERC5192, Ownable {
     error ZeroInitialPrice();
     error SeatOutOfRange();
     error NotSeatHolder();
+    error NotDelegate();
     error AlreadyMinted();
     error InvalidAcknowledgement();
     error InvalidArtProof();
@@ -46,10 +54,12 @@ contract SeatPortraits is ERC721, IERC5192, Ownable {
         uint256 burned
     );
     event PriceLowered(uint256 oldPrice, uint256 newPrice);
+    event MintedByDelegate(uint256 indexed seatId, address indexed vault, address indexed delegate, uint256 tokenId);
 
     string public constant DISCLAIMER =
         "Art only. Not a seat, not from the IMD team. No rewards, no rights, no roadmap. Made for fun.";
     uint256 private constant SEAT_COUNT = 2000;
+    address public constant DELEGATE_REGISTRY = 0x00000000000000447e69651d841bD8D104Bed493;
 
     address public immutable identity;
     address public immutable imd;
@@ -112,12 +122,36 @@ contract SeatPortraits is ERC721, IERC5192, Ownable {
         external
         returns (uint256 tokenId)
     {
+        return _mintPortrait(msg.sender, seatId, jpgSha256, webpSha256, proof, ack, false);
+    }
+
+    function mintAsDelegate(
+        address vault,
+        uint256 seatId,
+        bytes32 jpgSha256,
+        bytes32 webpSha256,
+        bytes32[] calldata proof,
+        bytes32 ack
+    ) external returns (uint256 tokenId) {
+        return _mintPortrait(vault, seatId, jpgSha256, webpSha256, proof, ack, true);
+    }
+
+    function _mintPortrait(
+        address keeper,
+        uint256 seatId,
+        bytes32 jpgSha256,
+        bytes32 webpSha256,
+        bytes32[] calldata proof,
+        bytes32 ack,
+        bool delegated
+    ) private returns (uint256 tokenId) {
         if (seatId >= SEAT_COUNT) revert SeatOutOfRange();
         if (ack != keccak256(bytes(DISCLAIMER))) revert InvalidAcknowledgement();
 
         Seat storage seat = _seats[seatId];
-        if (seat.keeperIndex[msg.sender] != 0) revert AlreadyMinted();
-        _checkSeatHolder(seatId);
+        if (seat.keeperIndex[keeper] != 0) revert AlreadyMinted();
+        _checkSeatHolder(seatId, keeper);
+        if (delegated) _checkDelegate(seatId, keeper);
 
         // The append-only keeper history also records whether the hashes were proved.
         uint256 keeperIndex = seat.keepers.length + 1;
@@ -133,25 +167,36 @@ contract SeatPortraits is ERC721, IERC5192, Ownable {
         uint256 pricePaid = price;
         uint256 burned = pricePaid / 2;
 
-        seat.keepers.push(msg.sender);
-        seat.keeperIndex[msg.sender] = keeperIndex;
+        seat.keepers.push(keeper);
+        seat.keeperIndex[keeper] = keeperIndex;
         tokenId = ++_lastTokenId;
         ++totalSupply;
         _seatByToken[tokenId] = seatId;
-        _mint(msg.sender, tokenId);
+        _mint(keeper, tokenId);
         emit Locked(tokenId);
-        emit Kept(seatId, msg.sender, tokenId, keeperIndex, pricePaid, burned);
+        emit Kept(seatId, keeper, tokenId, keeperIndex, pricePaid, burned);
+        if (delegated) emit MintedByDelegate(seatId, keeper, msg.sender, tokenId);
 
         SafeTransferLib.safeTransferFrom(imd, msg.sender, burnSink, burned);
         SafeTransferLib.safeTransferFrom(imd, msg.sender, payee, pricePaid - burned);
     }
 
-    function _checkSeatHolder(uint256 seatId) private view {
+    function _checkSeatHolder(uint256 seatId, address keeper) private view {
         // Normalize a reverted or malformed ownerOf response into the same gate failure.
         (bool success, bytes memory result) = identity.staticcall(abi.encodeCall(ISeatIdentity.ownerOf, (seatId)));
-        if (!success || result.length < 32 || abi.decode(result, (bytes32)) != bytes32(uint256(uint160(msg.sender)))) {
+        if (
+            !success || result.length < 32 || keeper == address(0)
+                || abi.decode(result, (bytes32)) != bytes32(uint256(uint160(keeper)))
+        ) {
             revert NotSeatHolder();
         }
+    }
+
+    function _checkDelegate(uint256 seatId, address vault) private view {
+        (bool success, bytes memory result) = DELEGATE_REGISTRY.staticcall(
+            abi.encodeCall(IDelegateRegistry.checkDelegateForERC721, (msg.sender, vault, identity, seatId, bytes32(0)))
+        );
+        if (!success || result.length < 32 || abi.decode(result, (uint256)) != 1) revert NotDelegate();
     }
 
     function lowerPrice(uint256 newPrice) external onlyOwner {
