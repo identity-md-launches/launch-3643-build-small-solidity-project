@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-// Registry used here: the REAL delegate.xyz DelegateRegistry v2.0 source, copied byte for byte (CC0-1.0,
+// Registry used here: the delegate.xyz DelegateRegistry v2.0 source, with local formatting (CC0-1.0,
 // pragma ^0.8.21) from github.com/delegatexyz/delegate-registry at commit
 // acc2674c185e8588d924a88ba91be38d79ad9e6d into test/delegate-registry/. Each test deploys it and
 // vm.etch-es its runtime code to SeatPortraits.DELEGATE_REGISTRY (0x00000000000000447e69651d841bD8D104Bed493).
@@ -189,7 +189,14 @@ contract SeatPortraitsDelegateTest is DelegateFixture, WalletGas {
     function testDirectMintWithRegistryPresentNeverCallsRegistry() public {
         _delegate(alice, hot, 0, 0, true);
         vm.expectCall(REG, bytes(""), 0);
+        vm.recordLogs();
         uint256 tokenId = _mintFirst(1999, alice);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(portraits)) {
+                assertNotEq(logs[i].topics[0], SeatPortraits.MintedByDelegate.selector, "direct mint logged delegate");
+            }
+        }
         assertEq(tokenId, 1);
         assertEq(portraits.ownerOf(1), alice);
         assertTrue(portraits.hasMinted(1999, alice));
@@ -302,9 +309,14 @@ contract SeatPortraitsDelegateTest is DelegateFixture, WalletGas {
 
         // Every IMD Transfer log has the delegate as sender; none comes from the vault.
         uint256 transfers;
+        bool sawDelegateEvent;
         bytes32 transferSig = keccak256("Transfer(address,address,uint256)");
         for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(portraits) && logs[i].topics[0] == SeatPortraits.MintedByDelegate.selector) {
+                sawDelegateEvent = true;
+            }
             if (logs[i].emitter == address(imd) && logs[i].topics[0] == transferSig) {
+                assertTrue(sawDelegateEvent, "IMD transfer preceded MintedByDelegate");
                 ++transfers;
                 assertEq(address(uint160(uint256(logs[i].topics[1]))), hot);
             }
@@ -453,6 +465,24 @@ contract SeatPortraitsDelegateTest is DelegateFixture, WalletGas {
     function testNotDelegateRegistryReturnsTwo() public {
         vm.etch(REG, address(new ValueRegistry()).code);
         _expectFirstReverts(hot, alice, 1999, SeatPortraits.NotDelegate.selector);
+    }
+
+    function testNotDelegateRegistryReturnsDirtyTrue() public {
+        bytes4 check = IDelegateRegistryV2.checkDelegateForERC721.selector;
+        vm.mockCall(REG, check, abi.encode(uint256(257)));
+        _expectFirstReverts(hot, alice, 1999, SeatPortraits.NotDelegate.selector);
+
+        vm.mockCall(REG, check, abi.encode((uint256(1) << 255) | 1));
+        _expectFirstReverts(hot, alice, 1999, SeatPortraits.NotDelegate.selector);
+    }
+
+    function testRegistryUsesFirstWordWhenReturnHasTrailingData() public {
+        bytes4 check = IDelegateRegistryV2.checkDelegateForERC721.selector;
+        vm.mockCall(REG, check, abi.encode(uint256(257), uint256(1)));
+        _expectFirstReverts(hot, alice, 1999, SeatPortraits.NotDelegate.selector);
+
+        vm.mockCall(REG, check, abi.encode(uint256(1), uint256(257)));
+        assertEq(portraits.ownerOf(_first(hot, alice, 1999)), alice);
     }
 
     function testRegistryIsStaticcalled() public {

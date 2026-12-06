@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-// Registry used here: the REAL delegate.xyz DelegateRegistry v2.0 source, copied byte for byte (CC0-1.0)
+// Registry used here: the delegate.xyz DelegateRegistry v2.0 source, with local formatting (CC0-1.0)
 // from github.com/delegatexyz/delegate-registry at commit acc2674c185e8588d924a88ba91be38d79ad9e6d into
 // test/delegate-registry/, deployed and its runtime code vm.etch-ed to SeatPortraits.DELEGATE_REGISTRY.
 
@@ -192,10 +192,11 @@ contract DelegateMintHandler is Test, SeatArtFixture {
     }
 }
 
-contract SeatPortraitsDelegateInvariantTest is SeatPortraitsFixture {
+abstract contract DelegateHandlerFixture is SeatPortraitsFixture {
     DelegateMintHandler internal handler;
     address[5] internal wallets;
     uint256[4] internal seatIds;
+    uint256 internal payerBudget;
 
     function setUp() public override {
         super.setUp();
@@ -203,9 +204,11 @@ contract SeatPortraitsDelegateInvariantTest is SeatPortraitsFixture {
         vm.etch(portraits.DELEGATE_REGISTRY(), address(deployed).code);
 
         wallets = [alice, bob, makeAddr("w2"), makeAddr("w3"), makeAddr("w4")];
-        for (uint256 i = 2; i < 5; ++i) {
-            imd.mint(wallets[i], BALANCE);
-            _approve(wallets[i], BALANCE);
+        // One delegate can pay the full price for every (seat, vault) pair.
+        payerBudget = seatIds.length * wallets.length * DEFAULT_PRICE;
+        for (uint256 i; i < wallets.length; ++i) {
+            imd.mint(wallets[i], payerBudget - imd.balanceOf(wallets[i]));
+            _approve(wallets[i], payerBudget);
         }
         seatIds = [uint256(1998), 1999, 0, 1];
         identity.mint(alice, 1998);
@@ -224,7 +227,9 @@ contract SeatPortraitsDelegateInvariantTest is SeatPortraitsFixture {
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
+}
 
+contract SeatPortraitsDelegateInvariantTest is DelegateHandlerFixture {
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 64
     function invariant_NoCustody() public view {
@@ -272,7 +277,7 @@ contract SeatPortraitsDelegateInvariantTest is SeatPortraitsFixture {
     /// forge-config: default.invariant.depth = 64
     function invariant_PaymentsConserved() public view {
         for (uint256 w; w < 5; ++w) {
-            assertEq(imd.balanceOf(wallets[w]), BALANCE - handler.spent(wallets[w]), "payer balance");
+            assertEq(imd.balanceOf(wallets[w]), payerBudget - handler.spent(wallets[w]), "payer balance");
         }
         assertEq(imd.balanceOf(burnSink), handler.burnedSum(), "burn sink");
         assertEq(imd.balanceOf(payee), handler.paidSum(), "payee");
@@ -309,5 +314,21 @@ contract SeatPortraitsDelegateInvariantTest is SeatPortraitsFixture {
             if (seatIds[i] == seatId) return i;
         }
         revert("unknown seat");
+    }
+}
+
+contract SeatPortraitsDelegateFundingTest is DelegateHandlerFixture {
+    function testOneDelegateCanPayForEverySeatWalletPair() public {
+        uint256 delegateIndex = 2;
+        for (uint256 s; s < seatIds.length; ++s) {
+            for (uint256 w; w < wallets.length; ++w) {
+                handler.mintDelegated(s, w, delegateIndex, 0);
+            }
+        }
+
+        assertEq(handler.delegatedMints(), seatIds.length * wallets.length);
+        assertEq(imd.balanceOf(wallets[delegateIndex]), 0);
+        assertEq(imd.allowance(wallets[delegateIndex], address(portraits)), 0);
+        assertEq(handler.spent(wallets[delegateIndex]), payerBudget);
     }
 }
